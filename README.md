@@ -6,7 +6,7 @@ CUDA→ROCm compatibility tools for porting NVIDIA-only GPU libraries to AMD HIP
 
 ### 1. `cuda-compat-shims` — Reusable CUDA→HIP shim headers ✅ Verified
 
-The shim layer developed for the [Sirius ROCm port](https://github.com/hamstergamerszhang-ops/sirius/tree/feat/rocm-port), extracted as a standalone header-only library usable by any CUDA→ROCm porting effort:
+The shim layer developed for the [Sirius ROCm port](https://github.com/mycomputercrashsalot/sirius-rocm), extracted as a standalone header-only library usable by any CUDA→ROCm porting effort:
 
 - `cuda_runtime.h` — 68 `cuda*`→`hip*` macro aliases + 6 type aliases (verified on gfx942)
 - `cub/` → hipCUB redirect + `namespace cub = hipcub` + `warp_threads = 64`
