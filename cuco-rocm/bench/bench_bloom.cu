@@ -87,8 +87,9 @@ int main(int argc, char** argv) {
       std::printf("bloom  blocks=%zu probe : %8.2f ms  %7.1f Mkeys/s\n",
                   num_blocks, ms, N / ms / 1000.0);
 
-      // Sanity: every inserted key must probe true.
-      std::vector<bool> out(N);
+      // Sanity: every inserted key must probe true. (uint8_t, not bool:
+      // vector<bool> is bit-packed and has no .data().)
+      std::vector<std::uint8_t> out(N);
       check(hipMemcpy(out.data(), d_out, N * sizeof(bool),
                       hipMemcpyDeviceToHost), "memcpy out");
       std::size_t missing = 0;
@@ -116,7 +117,7 @@ int main(int argc, char** argv) {
       std::printf("set    capacity=%zu probe : %8.2f ms  %7.1f Mkeys/s\n",
                   cap, ms, N / ms / 1000.0);
 
-      std::vector<bool> out(N);
+      std::vector<std::uint8_t> out(N);
       check(hipMemcpy(out.data(), d_out, N * sizeof(bool),
                       hipMemcpyDeviceToHost), "memcpy out");
       std::size_t missing = 0;
