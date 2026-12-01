@@ -100,10 +100,19 @@ jobs:
           # ubuntu-latest doesn't have one — compile-only is real signal (HIP
           # cross-compilation for --offload-arch doesn't need the device).
           # On a self-hosted ROCm runner, both binaries run for full verification.
+          # The bench: compiled always (template instantiation is real
+          # signal), run on a GPU runner. It self-checks (any false-negative
+          # on inserted keys fails the run), so it doubles as a functional
+          # test of the pow2-masked index paths at benchmark scale.
+          hipcc -o /tmp/bench_bloom cuco-rocm/bench/bench_bloom.cu \
+            -I cuco-rocm/include -I cuda-compat-shims/include --offload-arch=gfx942
+          echo "bench_bloom compile: EXIT=$?"
+
           if [ -e /dev/kfd ]; then
             echo "Real ROCm device detected -- running compiled tests"
             /tmp/test_bf
             /tmp/test_ss
+            /tmp/bench_bloom
           else
             echo "No /dev/kfd (expected on GitHub-hosted) -- compile-only verification passed."
           fi

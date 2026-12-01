@@ -39,6 +39,22 @@ cuCollections (cuco) is NVIDIA's GPU hash-map and bloom-filter library, used by 
 
 **approach:** use rocprim/hipcub primitives (warp shuffles, atomiccas) as building blocks, matching cuco's API surface exactly so downstream code compiles without changes. target: `namespace cuco`, same headers, same templates.
 
+**index math:** gpus have no hardware integer divide — a 64-bit `%` compiles
+to a ~20-40 instruction software sequence, and the bloom kernels paid one
+per key plus one per hash bit, the set kernels one per probe step. so:
+`words_per_block` is a template parameter on the bloom kernels (the in-block
+bit index becomes shifts/ands), and the default filter policy and static_set
+round their block/slot counts up to a power of two and mask (`& n-1`)
+instead of dividing. `arrow_filter_policy` opts out — the parquet split-block
+spec fixes the block mapping, so it keeps the exact `% num_blocks`. rounding
+that would overflow (counts near SIZE_MAX) falls back to the modulo path via
+a SIZE_MAX sentinel. `block_extent()`/`capacity()` still report what was
+asked for; the extra slots just sit empty.
+
+**bench:** `bench/bench_bloom.cu` times insert/probe at 8M keys and
+self-checks for false negatives, so it doubles as a functional test — CI
+runs it whenever a gpu (`/dev/kfd`) is present.
+
 **status:** drafted (6 headers). the test binaries (`test_bloom_filter.cu`,
 `test_static_set.cu`) compile with hipcc in this repo's CI on every run and
 assert 7/7 keys found / 6/6 correct. what's still missing is a real run —

@@ -29,6 +29,18 @@ struct default_filter_policy {
   /// Number of hash functions (optimal ~7 for 16 bits/key).
   __host__ __device__ std::size_t num_hash_functions() const { return 7; }
 
+  /// Opt-in: the filter may round the block count up to a power of two and
+  /// mask block indices instead of taking a modulo. GPUs have no hardware
+  /// integer divide — a 64-bit % compiles to a ~20-40 instruction software
+  /// sequence, and the add/probe kernels pay it once per key plus once per
+  /// hash bit. Rounding costs at most one extra bit of address space (the
+  /// allocated blocks between the requested extent and the rounded count
+  /// are simply never all reached) and only lowers the false-positive rate.
+  /// Policies whose block mapping is externally observable (parquet/Arrow
+  /// split-block interop) must NOT set this — arrow_filter_policy keeps the
+  /// exact `% num_blocks` the spec defines.
+  static constexpr bool pow2_blocks = true;
+
   /// Returns k hash values for the key, writing into the output range.
   template <typename KeyT, typename OutputIt>
   __host__ __device__ void hash(KeyT const& key, OutputIt out, std::size_t k) const {

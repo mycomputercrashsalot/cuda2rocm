@@ -56,6 +56,7 @@ __global__ void fill_empty_key_kernel(KeyT* slots, KeyT empty, std::size_t n) {
 
 template <typename KeyT, typename Hash, typename InputIt>
 __global__ void set_insert_kernel(KeyT* slots, std::size_t capacity,
+                                   std::size_t capacity_mask,
                                    KeyT empty_key, Hash hash,
                                    InputIt keys, std::size_t n) {
   std::size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -63,7 +64,13 @@ __global__ void set_insert_kernel(KeyT* slots, std::size_t capacity,
 
   KeyT key = keys[idx];
   for (std::size_t probe = 0; probe < capacity; ++probe) {
-    std::size_t slot_idx = hash(key, probe) % capacity;
+    // capacity_mask == SIZE_MAX means the capacity is NOT a power of two:
+    // fall back to the (slow, software-divide) modulo. The set rounds its
+    // capacity up to a power of two at construction, so the mask path is
+    // the normal one — one AND per probe step instead of a 64-bit divide.
+    std::size_t slot_idx = (capacity_mask == SIZE_MAX)
+                             ? hash(key, probe) % capacity
+                             : (hash(key, probe) & capacity_mask);
     KeyT old = atomicCAS(&slots[slot_idx], empty_key, key);
     if (old == empty_key || old == key) return;
   }
@@ -71,6 +78,7 @@ __global__ void set_insert_kernel(KeyT* slots, std::size_t capacity,
 
 template <typename KeyT, typename Hash, typename InputIt, typename OutputIt>
 __global__ void set_probe_kernel(KeyT const* slots, std::size_t capacity,
+                                   std::size_t capacity_mask,
                                    KeyT empty_key, Hash hash,
                                    InputIt keys, std::size_t n, OutputIt out) {
   std::size_t idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -79,7 +87,9 @@ __global__ void set_probe_kernel(KeyT const* slots, std::size_t capacity,
   KeyT key = keys[idx];
   bool found = false;
   for (std::size_t probe = 0; probe < capacity; ++probe) {
-    std::size_t slot_idx = hash(key, probe) % capacity;
+    std::size_t slot_idx = (capacity_mask == SIZE_MAX)
+                             ? hash(key, probe) % capacity
+                             : (hash(key, probe) & capacity_mask);
     KeyT slot = slots[slot_idx];
     if (slot == key) { found = true; break; }
     if (slot == empty_key) break;
@@ -94,12 +104,19 @@ template <typename KeyT, typename Hash>
 struct set_ref {
   KeyT const* slots;
   std::size_t capacity;
+  /// SIZE_MAX => capacity is not a power of two: use the modulo path.
+  /// Any other value is capacity-1: mask slot indices with it (one AND per
+  /// probe instead of a software 64-bit divide). static_set fills this in
+  /// when it hands out refs; a hand-built ref defaults to the safe path.
+  std::size_t capacity_mask = SIZE_MAX;
   KeyT empty_key;
   Hash hash;
 
   __host__ __device__ bool operator()(KeyT const& key) const {
     for (std::size_t probe = 0; probe < capacity; ++probe) {
-      std::size_t idx = hash(key, probe) % capacity;
+      std::size_t idx = (capacity_mask == SIZE_MAX)
+                          ? hash(key, probe) % capacity
+                          : (hash(key, probe) & capacity_mask);
       KeyT slot = slots[idx];
       if (slot == key) return true;
       if (slot == empty_key) return false;
@@ -157,22 +174,37 @@ class static_set {
     if (capacity_ == 0) {
       throw std::runtime_error("cuco::static_set: capacity must be greater than 0");
     }
-    // Overflow-safe byte count: capacity_ * sizeof(KeyT) can wrap size_t for a
-    // caller-supplied capacity near SIZE_MAX, yielding a small hipMalloc while
-    // kernels index the full capacity_ → OOB device access.
-    if (capacity_ != 0 && sizeof(KeyT) > SIZE_MAX / capacity_) {
+    // Round the ALLOCATED capacity up to a power of two so kernels and refs
+    // mask slot indices (one AND) instead of a software 64-bit divide per
+    // probe step. capacity() keeps reporting the requested value; the extra
+    // slots hold the empty key and only lower the load factor. A capacity
+    // too large to round (near SIZE_MAX) keeps the exact modulo path.
+    alloc_capacity_ = round_up_pow2(capacity_);
+    // The mask is only valid when the allocation is a true power of two —
+    // round_up_pow2 returns the input unchanged when rounding would overflow
+    // (a non-pow2 near SIZE_MAX), and masking with that would misroute
+    // probes. Detect the actual shape, not the rounding intent.
+    if ((alloc_capacity_ & (alloc_capacity_ - 1)) == 0) {
+      capacity_mask_ = alloc_capacity_ - 1;
+    } else {
+      capacity_mask_ = SIZE_MAX;  // cannot round: spec-exact modulo path
+    }
+    // Overflow-safe byte count: alloc_capacity_ * sizeof(KeyT) can wrap size_t
+    // for a caller-supplied capacity near SIZE_MAX, yielding a small hipMalloc
+    // while kernels index the full range → OOB device access.
+    if (alloc_capacity_ != 0 && sizeof(KeyT) > SIZE_MAX / alloc_capacity_) {
       throw std::runtime_error("cuco::static_set: capacity * sizeof(KeyT) overflows size_t");
     }
-    std::size_t bytes = capacity_ * sizeof(KeyT);
+    std::size_t bytes = alloc_capacity_ * sizeof(KeyT);
     if (hipMalloc(&slots_, bytes) != hipSuccess) {
       throw std::runtime_error("cuco::static_set: hipMalloc failed");
     }
     // Fill all slots with the empty key on the caller's stream. Launch enough
     // threads to cover the capacity — previously <<<1,1>>> only filled slot 0.
     std::size_t block = 256;
-    std::size_t grid = (capacity_ + block - 1) / block;
+    std::size_t grid = (alloc_capacity_ + block - 1) / block;
     if (grid == 0) grid = 1;
-    detail::fill_empty_key_kernel<KeyT><<<grid, block, 0, stream>>>(slots_, empty_key_, capacity_);
+    detail::fill_empty_key_kernel<KeyT><<<grid, block, 0, stream>>>(slots_, empty_key_, alloc_capacity_);
     if (hipGetLastError() != hipSuccess) {
       hipFree(slots_);
       slots_ = nullptr;
@@ -207,7 +239,7 @@ class static_set {
     std::size_t block = 256;
     std::size_t grid = (n + block - 1) / block;
     detail::set_insert_kernel<KeyT, Hash, InputIt>
-      <<<grid, block, 0, stream>>>(slots_, capacity_, empty_key_, hash_, first, n);
+      <<<grid, block, 0, stream>>>(slots_, alloc_capacity_, capacity_mask_, empty_key_, hash_, first, n);
   }
 
   /// Async probe: write `true`/`false` for each key. Tracks the stream so the
@@ -223,17 +255,30 @@ class static_set {
     std::size_t block = 256;
     std::size_t grid = (n + block - 1) / block;
     detail::set_probe_kernel<KeyT, Hash, InputIt, OutputIt>
-      <<<grid, block, 0, stream>>>(slots_, capacity_, empty_key_, hash_, first, n, out);
+      <<<grid, block, 0, stream>>>(slots_, alloc_capacity_, capacity_mask_, empty_key_, hash_, first, n, out);
   }
 
   /// Returns a reference object for contains queries.
   __host__ __device__ set_ref<KeyT, Hash> ref(contains_t) const {
-    return set_ref<KeyT, Hash>{slots_, capacity_, empty_key_, hash_};
+    return set_ref<KeyT, Hash>{slots_, alloc_capacity_, capacity_mask_, empty_key_, hash_};
   }
 
  private:
+  /// Smallest power of two >= v; returns v unchanged if v is already a
+  /// power of two, and returns v (not 0) when rounding would overflow —
+  /// the caller detects that as "cannot round" and keeps the modulo path.
+  static std::size_t round_up_pow2(std::size_t v) {
+    if (v <= 1) return 1;
+    if ((v & (v - 1)) == 0) return v;
+    std::size_t r = 1;
+    while (r < v && r != 0) r <<= 1;
+    return r == 0 ? v : r;
+  }
+
   KeyT* slots_{nullptr};
-  std::size_t capacity_{};
+  std::size_t capacity_{};        // requested capacity (API-visible)
+  std::size_t alloc_capacity_{};  // allocated slots (power of two when possible)
+  std::size_t capacity_mask_{};   // alloc_capacity_-1, or SIZE_MAX => modulo path
   KeyT empty_key_{};
   Hash hash_{};
   hipStream_t last_stream_{0};  // tracked for destructor sync
